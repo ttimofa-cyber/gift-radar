@@ -1,0 +1,7 @@
+.env
+*.session
+__pycache__/
+*.py[cod]
+.venv/
+app.log
+local.db
