@@ -1,8 +1,7 @@
-.git
-.venv
-__pycache__
-*.py[cod]
 .env
 *.session
-app.log
-local.db
+*.db
+app.log*
+__pycache__/
+.venv/
+*.zip

@@ -1,87 +1,85 @@
+"""Создание и проверка платежей. Единственный путь активации подписки за деньги."""
 from __future__ import annotations
-import asyncio, logging
-from sqlalchemy import text, select
+import logging, secrets
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import select
 from giftradar.config import Settings
-from giftradar.core import filters as F
+from giftradar.core.payments import Expected, Tx, ton_to_nano, verify
 from giftradar.db import models as M, repo
-from giftradar.db.session import session, engine
-from giftradar.scanner.sources import Source
 
 log = logging.getLogger(__name__)
-LOCK_ID = 746_001   # postgres advisory lock: только один сканер
+MAX_PENDING_PER_USER = 3
 
 
-async def try_lock() -> object | None:
-    """Возвращает соединение, держащее lock (None — сканер уже запущен). SQLite: без lock."""
-    eng = engine()
-    if eng.dialect.name != "postgresql":
-        return object()
-    conn = await eng.connect()
-    ok = (await conn.execute(text("select pg_try_advisory_lock(:i)"), {"i": LOCK_ID})).scalar()
-    if not ok:
-        await conn.close(); return None
-    return conn
+class PaymentsDisabled(RuntimeError):
+    pass
 
 
-async def scan_once(source: Source) -> tuple[int, int]:
-    """Один проход: сохранить новые листинги и поставить уведомления в очередь."""
-    async with session() as s:
-        log_row = M.ScanLog()
-        s.add(log_row); await s.commit()
-        try:
-            items = await source.fetch()
-            new_rows = []
-            for d in items:
-                row, is_new = await repo.upsert_listing(s, d)
-                if is_new:
-                    new_rows.append(row)
-            if new_rows:
-                await _enqueue(s, new_rows)
-            log_row.ok, log_row.fetched, log_row.new = True, len(items), len(new_rows)
-            st = await s.get(M.ScannerState, "last_ok") or M.ScannerState(key="last_ok")
-            st.value = {"at": M.now().isoformat(), "fetched": len(items)}
-            s.add(st)
-            return len(items), len(new_rows)
-        except Exception as e:
-            log_row.error = repr(e)[:1000]
-            raise
-        finally:
-            log_row.finished_at = M.now()
-            await s.commit()
+def _utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-async def _enqueue(s, new_rows):
-    users = await repo.notify_candidates(s)
-    for uid, data in users:
-        f = F.Filter(**(data or {}))
-        for l in new_rows:
-            if F.matches(f, repo.listing_dict(l)):
-                await repo.enqueue(s, uid, l.id)
+def ready(cfg: Settings) -> bool:
+    return bool(cfg.TON_PAYMENTS_ENABLED and cfg.TON_RECEIVE_ADDRESS)
 
 
-async def run_forever(cfg: Settings, source: Source, stop: asyncio.Event, on_error=None):
-    lock = await try_lock()
-    if lock is None:
-        log.warning("Другой сканер уже работает — этот экземпляр простаивает")
-        await stop.wait(); return
-    backoff = 5
-    try:
-        while not stop.is_set():
-            try:
-                fetched, new = await scan_once(source)
-                log.info("scan ok fetched=%s new=%s", fetched, new)
-                backoff = 5
-                delay = cfg.SCAN_INTERVAL_SEC
-            except Exception as e:
-                log.exception("scan failed")
-                if on_error:
-                    await on_error(f"Сканер: {e!r}")
-                delay, backoff = backoff, min(backoff * 2, 600)
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=delay)
-            except asyncio.TimeoutError:
-                pass
-    finally:
-        await source.close()
-        if hasattr(lock, "close"):
-            await lock.close()
+async def create_payment(s, cfg: Settings, uid: int, plan: str) -> M.Payment:
+    if not ready(cfg):
+        raise PaymentsDisabled("Оплата TON отключена")
+    if plan not in cfg.plans:
+        raise ValueError("Неизвестный тариф")
+    pending = (await s.execute(select(M.Payment).where(M.Payment.user_id == uid, M.Payment.status == "pending"))).scalars().all()
+    live = [p for p in pending if _utc(p.created_at) + timedelta(minutes=cfg.PAYMENT_TTL_MIN) > M.now()]
+    if len(live) >= MAX_PENDING_PER_USER:
+        raise ValueError("Слишком много неоплаченных счетов. Дождитесь их истечения.")
+    p = M.Payment(user_id=uid, plan=plan, amount_nano=ton_to_nano(cfg.plans[plan]["price_ton"]),
+                  memo="GR" + secrets.token_hex(6).upper())
+    s.add(p)
+    await s.commit()
+    return p
+
+
+async def check_payment(s, cfg: Settings, p: M.Payment, txs: list[Tx]) -> str:
+    """Возвращает итог: verified | pending | expired | rejected. Подписка активируется только внутри."""
+    if p.status == "verified":
+        return "verified"
+    if p.status in ("rejected",):
+        return "rejected"
+    if not ready(cfg):
+        return "pending"            # платежи выключены — ничего не подтверждаем
+    created = _utc(p.created_at)
+    mine = [t for t in txs if t.comment.strip() == p.memo]
+    used = {h for (h,) in (await s.execute(select(M.Payment.tx_hash).where(M.Payment.tx_hash.is_not(None)))).all()}
+    exp = Expected(cfg.TON_RECEIVE_ADDRESS, p.amount_nano, p.memo, int(created.timestamp()) - 60)
+    first_reason = "transaction_not_found"
+    for i, tx in enumerate(mine):
+        v = verify(tx, exp, used)
+        if i == 0:
+            first_reason = v.reason
+        if v.ok:
+            if await repo.activate_verified_payment(s, p.id, tx.hash, cfg.plans):
+                log.info("payment %s verified tx=%s", p.id, tx.hash)
+            await s.refresh(p)
+            return p.status
+    p.verdict = first_reason
+    if not mine and created + timedelta(minutes=cfg.PAYMENT_TTL_MIN) < M.now():
+        p.status = "expired"
+    await s.commit()
+    return p.status
+
+
+async def reconcile(s, cfg: Settings, fetch) -> list[M.Payment]:
+    """Фоновая сверка всех неоплаченных счетов одним запросом к TON API. Возвращает подтверждённые."""
+    # pending + недавно истёкшие: поздний перевод тоже должен активироваться автоматически
+    since = M.now() - timedelta(hours=24)
+    pend = (await s.execute(select(M.Payment).where(
+        M.Payment.status.in_(("pending", "expired")), M.Payment.created_at >= since))).scalars().all()
+    if not pend:
+        return []
+    txs = await fetch(cfg)
+    done = []
+    for p in pend:
+        was = p.status
+        if await check_payment(s, cfg, p, txs) == "verified" and was != "verified":
+            done.append(p)
+    return done

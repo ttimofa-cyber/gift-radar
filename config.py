@@ -22,14 +22,14 @@ class Settings(BaseSettings):
     SCAN_MIN_REQUEST_GAP_SEC: float = 1.0
     SCAN_PAGE_LIMIT: int = 50
     SCAN_MAX_PAGES_PER_GIFT: int = 4
-    SCANNER_SOURCE: str = "mock"          # telegram | mock; безопасный режим до настройки сессии
+    SCANNER_SOURCE: str = "telegram"      # telegram | mock
 
     # Уведомления
     FREE_DAILY_NOTIFICATIONS: int = 20
     NOTIFY_PER_MINUTE: int = 20
 
     # Подписка / TON
-    TON_PAYMENTS_ENABLED: bool = False
+    TON_PAYMENTS_ENABLED: bool = True
     TON_RECEIVE_ADDRESS: str = ""
     TON_API_BASE: str = "https://toncenter.com/api/v3"
     PAYMENT_TTL_MIN: int = 60
