@@ -1,7 +1,0 @@
-.env
-*.session
-*.db
-app.log*
-__pycache__/
-.venv/
-*.zip
